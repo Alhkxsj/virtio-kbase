@@ -363,5 +363,11 @@ int vkbase_mali_kcpu_signal_after_cqs(struct vkbase_context *ctx,
                                       uint64_t seqno_va,
                                       uint64_t target_val,
                                       int *out_fence_fd);
+int vkbase_mali_kcpu_signal_after_cqs_multi(struct vkbase_context *ctx,
+                                            struct vkbase_queue *kcpu_q,
+                                            const uint64_t *seqno_vas,
+                                            const uint64_t *target_vals,
+                                            uint32_t nr_objs,
+                                            int *out_fence_fd);
 
 #endif /* VKBASE_INTERNAL_H_ */

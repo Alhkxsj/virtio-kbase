@@ -59,6 +59,7 @@ struct vdrm_ccmd_rsp {
 #define VKBASE_CAP_DMA_HEAP_IMPORT    (1u << 8)
 #define VKBASE_CAP_FAST_RING          (1u << 9)
 #define VKBASE_CAP_EVENT_READ         (1u << 10)
+#define VKBASE_CAP_MULTI_WAIT         (1u << 11)
 #define VKBASE_REQUIRED_CAPS (VKBASE_CAP_CSF | VKBASE_CAP_ARENA_IO_COHERENT | VKBASE_CAP_EXEC_VA | VKBASE_CAP_MEM_ALIAS | VKBASE_CAP_SUBMIT_ACK | VKBASE_CAP_EVENT_IO)
 
 /* High bit of virtio-gpu blob_id requests Write-Combining (Normal-NC) Guest
@@ -164,6 +165,9 @@ enum vkbase_ccmd {
    VKBASE_CCMD_EVENT_SIGNAL = 21,
 
    VKBASE_CCMD_EVENT_IO = 22,
+
+   /* Multi-queue async KCPU fence wait (single VM-exit + single KCPU ioctl) */
+   VKBASE_CCMD_QUEUE_WAIT_MULTI = 23,
 
    VKBASE_CCMD_MAX
 };
@@ -486,6 +490,17 @@ struct vkbase_ccmd_queue_wait_rsp {
    uint64_t cs_extract;
 };
 KBASE_PROTO_STATIC_ASSERT(vkbase_ccmd_queue_wait_rsp)
+
+#define VKBASE_QUEUE_WAIT_MULTI_MAX 8u
+
+struct vkbase_ccmd_queue_wait_multi_req {
+   struct vdrm_ccmd_req hdr;
+   uint32_t count;
+   uint32_t flags;
+   uint32_t queue_ids[VKBASE_QUEUE_WAIT_MULTI_MAX];
+   uint64_t target_seqnos[VKBASE_QUEUE_WAIT_MULTI_MAX];
+};
+KBASE_PROTO_STATIC_ASSERT(vkbase_ccmd_queue_wait_multi_req)
 
 struct vkbase_ccmd_queue_status_req {
    struct vdrm_ccmd_req hdr;

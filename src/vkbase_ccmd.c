@@ -1113,7 +1113,9 @@ vkbase_worker_main(void *opaque)
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             bool recheck =
                __atomic_load_n(&sh->fast_head, __ATOMIC_ACQUIRE) !=
-               __atomic_load_n(&sh->fast_tail, __ATOMIC_RELAXED);
+               __atomic_load_n(&sh->fast_tail, __ATOMIC_RELAXED) ||
+               __atomic_load_n(&sh->event_request, __ATOMIC_ACQUIRE) !=
+               __atomic_load_n(&sh->event_reply, __ATOMIC_RELAXED);
             if (!recheck && !__atomic_load_n(&ctx->worker_kicked, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&ctx->worker_stop, __ATOMIC_ACQUIRE) &&
                 !vkbase_ctx_stopped(ctx)) {
@@ -1135,9 +1137,9 @@ vkbase_worker_main(void *opaque)
 
       busy_start_ns = 0;
       uint64_t idle_ns = now - last_active_ns;
-      if (idle_ns < 2000000ull) {
-         /* Stay hot with host_awake==1 for 2ms after last activity so back-to-
-          * back frames never hit a sleep-stall or wake VM-exit. */
+      if (idle_ns < 6000000ull) {
+         /* Stay hot with host_awake==1 for 6ms after last activity so back-to-
+          * back frames & Wayland buffer release waits never hit wake NOPs. */
 #if defined(__aarch64__)
          __asm__ volatile("yield" ::: "memory");
 #else
@@ -1152,7 +1154,9 @@ vkbase_worker_main(void *opaque)
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       bool recheck_ring =
          __atomic_load_n(&sh->fast_head, __ATOMIC_ACQUIRE) !=
-         __atomic_load_n(&sh->fast_tail, __ATOMIC_RELAXED);
+         __atomic_load_n(&sh->fast_tail, __ATOMIC_RELAXED) ||
+         __atomic_load_n(&sh->event_request, __ATOMIC_ACQUIRE) !=
+         __atomic_load_n(&sh->event_reply, __ATOMIC_RELAXED);
       if (!recheck_ring && !__atomic_load_n(&ctx->worker_kicked, __ATOMIC_ACQUIRE) &&
           !__atomic_load_n(&ctx->worker_stop, __ATOMIC_ACQUIRE) &&
           !vkbase_ctx_stopped(ctx)) {
@@ -1281,6 +1285,49 @@ handle_queue_wait(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr,
    rsp->current_seqno = cur;
    rsp->cs_extract = __atomic_load_n(q->cs_extract, __ATOMIC_ACQUIRE);
    return 0;
+}
+
+static int
+handle_queue_wait_multi(struct vkbase_context *ctx,
+                        const struct vdrm_ccmd_req *hdr,
+                        int *out_fence_fd)
+{
+   if (hdr->len < sizeof(struct vkbase_ccmd_queue_wait_multi_req))
+      return -EINVAL;
+   const struct vkbase_ccmd_queue_wait_multi_req *req =
+      (const struct vkbase_ccmd_queue_wait_multi_req *)hdr;
+
+   if (!(req->flags & VKBASE_QUEUE_WAIT_FLAG_ASYNC_FENCE) ||
+       !out_fence_fd || *out_fence_fd >= 0 ||
+       !req->count || req->count > VKBASE_QUEUE_WAIT_MULTI_MAX)
+      return -EINVAL;
+
+   uint64_t vas[VKBASE_QUEUE_WAIT_MULTI_MAX];
+   uint64_t vals[VKBASE_QUEUE_WAIT_MULTI_MAX];
+   uint32_t nr_pending = 0;
+   struct vkbase_queue *kcpu_q = NULL;
+
+   for (uint32_t i = 0; i < req->count; i++) {
+      struct vkbase_queue *q = find_queue(ctx, req->queue_ids[i]);
+      if (!q || req->target_seqnos[i] == 0 ||
+          req->target_seqnos[i] > q->last_target_seqno)
+         return -EINVAL;
+      uint64_t cur = read_queue_seqno(ctx, q);
+      if (vkbase_ctx_stopped(ctx))
+         return -EIO;
+      if (cur >= req->target_seqnos[i])
+         continue;
+      if (!kcpu_q)
+         kcpu_q = q;
+      vas[nr_pending] = q->seqno_va;
+      vals[nr_pending] = req->target_seqnos[i] - 1;
+      nr_pending++;
+   }
+
+   if (nr_pending == 0)
+      return 0;
+   return vkbase_mali_kcpu_signal_after_cqs_multi(ctx, kcpu_q, vas, vals,
+                                                  nr_pending, out_fence_fd);
 }
 
 static int
@@ -1606,6 +1653,9 @@ vkbase_ctx_submit_ccmd(struct vkbase_context *ctx,
          break;
       case VKBASE_CCMD_QUEUE_WAIT:
          ret = handle_queue_wait(ctx, hdr, out_fence_fd);
+         break;
+      case VKBASE_CCMD_QUEUE_WAIT_MULTI:
+         ret = handle_queue_wait_multi(ctx, hdr, out_fence_fd);
          break;
       case VKBASE_CCMD_QUEUE_STATUS:
          ret = handle_queue_status(ctx, hdr);

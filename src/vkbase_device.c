@@ -205,7 +205,8 @@ vkbase_device_create(const struct vkbase_config *cfg)
 
    dev->caps = VKBASE_CAP_CSF | VKBASE_CAP_EXEC_VA | VKBASE_CAP_MEM_ALIAS |
                VKBASE_CAP_SUBMIT_ACK | VKBASE_CAP_EVENT_IO |
-               VKBASE_CAP_FAST_RING | VKBASE_CAP_EVENT_READ;
+               VKBASE_CAP_FAST_RING | VKBASE_CAP_EVENT_READ |
+               VKBASE_CAP_MULTI_WAIT;
    if (access(dev->dma_heap_path, R_OK) == 0)
       dev->caps |= VKBASE_CAP_DMA_HEAP_SCANOUT | VKBASE_CAP_DMA_HEAP_IMPORT;
    if (dev->uapi_major > 1 || dev->uapi_minor >= 14)

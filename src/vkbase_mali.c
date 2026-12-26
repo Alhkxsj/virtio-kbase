@@ -848,40 +848,47 @@ vkbase_mali_queue_destroy(struct vkbase_context *ctx, struct vkbase_queue *q)
 }
 
 int
-vkbase_mali_kcpu_signal_after_cqs(struct vkbase_context *ctx,
-                                  struct vkbase_queue *q,
-                                  uint64_t seqno_va,
-                                  uint64_t target_val,
-                                  int *out_fence_fd)
+vkbase_mali_kcpu_signal_after_cqs_multi(struct vkbase_context *ctx,
+                                        struct vkbase_queue *kcpu_q,
+                                        const uint64_t *seqno_vas,
+                                        const uint64_t *target_vals,
+                                        uint32_t nr_objs,
+                                        int *out_fence_fd)
 {
-   if (!q || !q->kcpu_valid || !out_fence_fd || seqno_va != q->seqno_va)
+   if (!kcpu_q || !kcpu_q->kcpu_valid || !seqno_vas || !target_vals ||
+       !nr_objs || nr_objs > VKBASE_QUEUE_WAIT_MULTI_MAX || !out_fence_fd)
       return -EINVAL;
    if (vkbase_ctx_stopped(ctx))
       return -EIO;
-   base_kcpu_queue_id kid = q->kcpu_id;
+   base_kcpu_queue_id kid = kcpu_q->kcpu_id;
 
-   struct base_cqs_wait_operation_info wait_op = {
-      .addr = seqno_va,
-      .val = target_val,
-      .operation = BASEP_CQS_WAIT_OPERATION_GT,
-      .data_type = BASEP_CQS_DATA_TYPE_U64,
-   };
-   struct base_cqs_wait_info wait_obj = {
-      .addr = seqno_va,
-      .val = (uint32_t)target_val,
-   };
+   struct base_cqs_wait_operation_info wait_ops[VKBASE_QUEUE_WAIT_MULTI_MAX];
+   struct base_cqs_wait_info wait_objs[VKBASE_QUEUE_WAIT_MULTI_MAX];
+   for (uint32_t i = 0; i < nr_objs; i++) {
+      wait_ops[i] = (struct base_cqs_wait_operation_info){
+         .addr = seqno_vas[i],
+         .val = target_vals[i],
+         .operation = BASEP_CQS_WAIT_OPERATION_GT,
+         .data_type = BASEP_CQS_DATA_TYPE_U64,
+      };
+      wait_objs[i] = (struct base_cqs_wait_info){
+         .addr = seqno_vas[i],
+         .val = (uint32_t)target_vals[i],
+      };
+   }
    struct base_fence fence_obj = {
       .basep = { .fd = -1, .stream_fd = -1 },
    };
    struct base_kcpu_command wait_cmd = {0};
    struct base_kcpu_command sig_cmd = {0};
 
-   /* Prefer 64-bit CQS_WAIT_OPERATION when supported to avoid 32-bit wrap */
+   /* Mali r49p1 KCPU enqueue requires FENCE_SIGNAL in its own nr_commands=1
+    * ioctl, while CQS_WAIT_OPERATION accepts all nr_objs in a single command. */
    bool used_op = false;
    if (!ctx->cqs_wait_op_unsupported) {
       wait_cmd.type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION;
-      wait_cmd.info.cqs_wait_operation.objs = (uintptr_t)&wait_op;
-      wait_cmd.info.cqs_wait_operation.nr_objs = 1;
+      wait_cmd.info.cqs_wait_operation.objs = (uintptr_t)wait_ops;
+      wait_cmd.info.cqs_wait_operation.nr_objs = nr_objs;
       struct kbase_ioctl_kcpu_queue_enqueue enq = {
          .addr = (uintptr_t)&wait_cmd,
          .nr_commands = 1,
@@ -893,19 +900,21 @@ vkbase_mali_kcpu_signal_after_cqs(struct vkbase_context *ctx,
          ctx->cqs_wait_op_unsupported = true;
       } else {
          int err = -errno;
-         vkbase_log("vkbase: KCPU CQS_WAIT_OP failed: %d (id=%u)",
-                    err, kid);
+         vkbase_log("vkbase: KCPU CQS_WAIT_OP failed: %d (id=%u nr=%u)",
+                    err, kid, nr_objs);
          return err;
       }
    }
 
    if (!used_op) {
-      if (target_val >= UINT32_MAX)
-         return -EOVERFLOW;
+      for (uint32_t i = 0; i < nr_objs; i++) {
+         if (target_vals[i] >= UINT32_MAX)
+            return -EOVERFLOW;
+      }
       memset(&wait_cmd, 0, sizeof(wait_cmd));
       wait_cmd.type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT;
-      wait_cmd.info.cqs_wait.objs = (uintptr_t)&wait_obj;
-      wait_cmd.info.cqs_wait.nr_objs = 1;
+      wait_cmd.info.cqs_wait.objs = (uintptr_t)wait_objs;
+      wait_cmd.info.cqs_wait.nr_objs = nr_objs;
       struct kbase_ioctl_kcpu_queue_enqueue enq = {
          .addr = (uintptr_t)&wait_cmd,
          .nr_commands = 1,
@@ -913,8 +922,8 @@ vkbase_mali_kcpu_signal_after_cqs(struct vkbase_context *ctx,
       };
       if (xioctl(ctx->mali_fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq) < 0) {
          int err = -errno;
-         vkbase_log("vkbase: KCPU CQS_WAIT failed: %d (id=%u)",
-                    err, kid);
+         vkbase_log("vkbase: KCPU CQS_WAIT failed: %d (id=%u nr=%u)",
+                    err, kid, nr_objs);
          return err;
       }
    }
@@ -928,8 +937,8 @@ vkbase_mali_kcpu_signal_after_cqs(struct vkbase_context *ctx,
    };
    if (xioctl(ctx->mali_fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enq_sig) < 0) {
       int err = -errno;
-      vkbase_log("vkbase: KCPU FENCE_SIGNAL failed: %d (id=%u)",
-                 err, kid);
+      vkbase_log("vkbase: KCPU FENCE_SIGNAL failed: %d (id=%u nr=%u)",
+                 err, kid, nr_objs);
       return err;
    }
 
@@ -937,4 +946,17 @@ vkbase_mali_kcpu_signal_after_cqs(struct vkbase_context *ctx,
       return -EIO;
    *out_fence_fd = fence_obj.basep.fd;
    return 0;
+}
+
+int
+vkbase_mali_kcpu_signal_after_cqs(struct vkbase_context *ctx,
+                                  struct vkbase_queue *q,
+                                  uint64_t seqno_va,
+                                  uint64_t target_val,
+                                  int *out_fence_fd)
+{
+   if (!q || seqno_va != q->seqno_va)
+      return -EINVAL;
+   return vkbase_mali_kcpu_signal_after_cqs_multi(ctx, q, &seqno_va,
+                                                  &target_val, 1, out_fence_fd);
 }
