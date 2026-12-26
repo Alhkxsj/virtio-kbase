@@ -91,7 +91,14 @@ vkbase_dvfs_notify_submit(struct vkbase_device *dev, unsigned count)
          socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
          if (connect(fd, (struct sockaddr *)&addr, alen) == 0) {
             dev->dvfs_sock = fd;
+            vkbase_log("vkbase: connected to @%s DVFS daemon", VKBASE_POWERD_SOCKET);
          } else {
+            static bool logged_dvfs_err;
+            if (!logged_dvfs_err) {
+               logged_dvfs_err = true;
+               vkbase_log("vkbase: @%s connect failed: errno=%d (%s)",
+                          VKBASE_POWERD_SOCKET, errno, strerror(errno));
+            }
             close(fd);
          }
       }

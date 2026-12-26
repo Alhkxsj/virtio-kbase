@@ -1068,14 +1068,22 @@ vkbase_worker_main(void *opaque)
          __atomic_store_n(&ctx->worker_kicked, false, __ATOMIC_RELEASE);
          pthread_mutex_lock(&ctx->lock);
          if (!vkbase_ctx_stopped(ctx) && ctx->shmem_ptr) {
+            if (read_pending) {
+               read_event_locked(ctx, sh, request);
+               did_work = true;
+            }
             if (ring_pending) {
                int r = drain_fast_ring_locked(ctx, false);
                if (r > 0)
                   did_work = true;
             }
             gpu_busy = sync_shmem_queue_seqnos(ctx);
-            if (read_pending && !vkbase_ctx_stopped(ctx))
-               read_event_locked(ctx, sh, request);
+            uint64_t req2 = __atomic_load_n(&sh->event_request, __ATOMIC_ACQUIRE);
+            if (req2 != __atomic_load_n(&sh->event_reply, __ATOMIC_RELAXED) &&
+                !vkbase_ctx_stopped(ctx)) {
+               read_event_locked(ctx, sh, req2);
+               did_work = true;
+            }
          } else {
             gpu_busy = false;
          }
