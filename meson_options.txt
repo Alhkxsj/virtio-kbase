@@ -1,0 +1,2 @@
+option('hardware_tests', type: 'boolean', value: false,
+       description: 'Register the physical Mali loopback test (can hang the host GPU)')

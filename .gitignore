@@ -1,0 +1,10 @@
+build/
+install/
+scratch/
+*.o
+*.a
+*.so
+*.tar.gz
+*.ext4
+*.img
+__pycache__/
