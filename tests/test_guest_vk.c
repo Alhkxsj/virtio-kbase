@@ -188,6 +188,57 @@ static int run_compute_test(VkPhysicalDevice phys, VkDevice dev, VkQueue queue,
     }
     printf("[COMPUTE] %u/%u exact matches (out[0]=%u, out[1023]=%u) -> %s\n",
            ok, N, p_out[0], p_out[N - 1], ok == N ? "PASS" : "FAIL");
+    if (ok == N && getenv("VKBASE_BENCH_TIMELINE")) {
+        VkSemaphore semaphore;
+        VK_CHECK(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &(VkSemaphoreTypeCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            },
+        }, NULL, &semaphore));
+        uint64_t target = 0;
+        VkSemaphoreWaitInfo wait_info = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &target,
+        };
+        VK_CHECK(vkWaitSemaphores(dev, &wait_info, 0));
+        uint64_t start = now_us();
+        enum { RUNS = 512 };
+        for (unsigned r = 0; r < RUNS; ++r) {
+            target++;
+            if (vkWaitSemaphores(dev, &wait_info, 0) != VK_TIMEOUT)
+                return 1;
+            for (unsigned j = 0; j < N; ++j)
+                p_in[j] = 31 * r + j;
+            VK_CHECK(vkFlushMappedMemoryRanges(dev, 1, fl));
+            VK_CHECK(vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .pNext = &(VkTimelineSemaphoreSubmitInfo){
+                    .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                    .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &target,
+                },
+                .commandBufferCount = 1, .pCommandBuffers = &cb,
+                .signalSemaphoreCount = 1, .pSignalSemaphores = &semaphore,
+            }, VK_NULL_HANDLE));
+            VK_CHECK(vkWaitSemaphores(dev, &wait_info, 5000000000ULL));
+            uint64_t value;
+            VK_CHECK(vkGetSemaphoreCounterValue(dev, semaphore, &value));
+            if (value != target)
+                return 1;
+            VK_CHECK(vkInvalidateMappedMemoryRanges(dev, 1, &fl[1]));
+            for (unsigned j = 0; j < N; ++j) {
+                if (p_out[j] != (31 * r + j) * 3u + 7u) {
+                    fprintf(stderr, "Timeline mismatch run=%u index=%u\n", r, j);
+                    return 1;
+                }
+            }
+        }
+        printf("[TIMELINE] count=%u checked=%u elapsed_us=%llu\n",
+               RUNS, RUNS * N, (unsigned long long)(now_us() - start));
+        VK_CHECK(vkQueueWaitIdle(queue));
+        vkDestroySemaphore(dev, semaphore, NULL);
+    }
     if (ok == N && getenv("VKBASE_BENCH_DISPATCH")) {
         enum { RUNS = 512 };
         uint64_t submit = 0, wait = 0;
@@ -647,6 +698,10 @@ int main(void)
     VkDevice dev;
     VK_CHECK(vkCreateDevice(phys, &(VkDeviceCreateInfo){
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = getenv("VKBASE_BENCH_TIMELINE") ? &(VkPhysicalDeviceTimelineSemaphoreFeatures){
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+            .timelineSemaphore = VK_TRUE,
+        } : NULL,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,

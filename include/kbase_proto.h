@@ -58,6 +58,7 @@ struct vdrm_ccmd_rsp {
 #define VKBASE_CAP_EVENT_IO           (1u << 7)
 #define VKBASE_CAP_DMA_HEAP_IMPORT    (1u << 8)
 #define VKBASE_CAP_FAST_RING          (1u << 9)
+#define VKBASE_CAP_EVENT_READ         (1u << 10)
 #define VKBASE_REQUIRED_CAPS (VKBASE_CAP_CSF | VKBASE_CAP_ARENA_IO_COHERENT | VKBASE_CAP_EXEC_VA | VKBASE_CAP_MEM_ALIAS | VKBASE_CAP_SUBMIT_ACK | VKBASE_CAP_EVENT_IO)
 
 /* High bit of virtio-gpu blob_id requests Write-Combining (Normal-NC) Guest
@@ -96,6 +97,11 @@ struct vkbase_shmem {
    uint32_t host_awake;  /* 1 = Host worker actively polling, 0 = parked */
    uint32_t fast_pad;
    uint8_t  fast_ring[VKBASE_FAST_RING_SIZE];
+   uint64_t event_request;
+   uint64_t event_reply;
+   uint64_t event_words[2];
+   uint32_t event_valid;
+   uint32_t event_pad;
 };
 KBASE_PROTO_STATIC_ASSERT(vkbase_shmem)
 

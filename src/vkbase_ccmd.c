@@ -127,7 +127,7 @@ handle_get_props(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr)
    else
       rsp->caps &= ~VKBASE_CAP_ARENA_IO_COHERENT;
    if (!ctx->worker_lock_init || !ctx->shmem_ptr)
-      rsp->caps &= ~VKBASE_CAP_FAST_RING;
+      rsp->caps &= ~(VKBASE_CAP_FAST_RING | VKBASE_CAP_EVENT_READ);
 
    if ((req->guest_caps & VKBASE_REQUIRED_CAPS) != VKBASE_REQUIRED_CAPS ||
        (rsp->caps & VKBASE_REQUIRED_CAPS) != VKBASE_REQUIRED_CAPS) {
@@ -1021,6 +1021,23 @@ drain_fast_ring_locked(struct vkbase_context *ctx, bool wait_on_full)
    return submitted;
 }
 
+static void
+read_event_locked(struct vkbase_context *ctx, struct vkbase_shmem *sh,
+                  uint64_t request)
+{
+   struct vkbase_bo *bo = find_bo(ctx, (uint32_t)request);
+   bool valid = bo && bo->kind == VKBASE_BO_GPU_ONLY &&
+                bo->flags == VKBASE_BO_FLAG_CSF_EVENT && bo->cpu_map &&
+                bo->size >= sizeof(sh->event_words);
+   if (valid) {
+      const uint64_t *words = bo->cpu_map;
+      for (unsigned i = 0; i < 2; i++)
+         sh->event_words[i] = __atomic_load_n(&words[i], __ATOMIC_ACQUIRE);
+   }
+   sh->event_valid = valid;
+   __atomic_store_n(&sh->event_reply, request, __ATOMIC_RELEASE);
+}
+
 static void *
 vkbase_worker_main(void *opaque)
 {
@@ -1044,7 +1061,9 @@ vkbase_worker_main(void *opaque)
          __atomic_load_n(&sh->fast_head, __ATOMIC_ACQUIRE) !=
          __atomic_load_n(&sh->fast_tail, __ATOMIC_RELAXED);
 
-      if (ring_pending || gpu_busy ||
+      uint64_t request = __atomic_load_n(&sh->event_request, __ATOMIC_ACQUIRE);
+      bool read_pending = request != __atomic_load_n(&sh->event_reply, __ATOMIC_RELAXED);
+      if (ring_pending || gpu_busy || read_pending ||
           __atomic_load_n(&ctx->worker_kicked, __ATOMIC_ACQUIRE)) {
          __atomic_store_n(&ctx->worker_kicked, false, __ATOMIC_RELEASE);
          pthread_mutex_lock(&ctx->lock);
@@ -1055,6 +1074,8 @@ vkbase_worker_main(void *opaque)
                   did_work = true;
             }
             gpu_busy = sync_shmem_queue_seqnos(ctx);
+            if (read_pending && !vkbase_ctx_stopped(ctx))
+               read_event_locked(ctx, sh, request);
          } else {
             gpu_busy = false;
          }

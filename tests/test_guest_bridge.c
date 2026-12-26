@@ -215,6 +215,58 @@ int main(void)
    assert(!kbase_virtio_event_io(&guest,1,0,shadow,16,false));
    assert(shadow[0] == 23 && shadow[1] == 9);
 
+   guest.caps |= VKBASE_CAP_EVENT_READ;
+   unsigned initial = flushes;
+   assert(!kbase_virtio_event_io(&guest,1,0,shadow,16,false));
+   assert(flushes == initial + 1 && mem.sh.event_request == 0);
+   mem.sh.host_awake = 1;
+   mem.sh.base.rsp_mem_offset = offsetof(struct vkbase_shmem, event_request);
+   assert(!kbase_virtio_event_io(&guest,1,0,shadow,16,false));
+   assert(flushes == initial + 2 && !mem.sh.event_request);
+   mem.sh.base.rsp_mem_offset = sizeof(mem.sh);
+   guest.event_read_busy = true;
+   assert(!kbase_virtio_event_io(&guest,1,0,shadow,16,false));
+   assert(flushes == initial + 3 && !mem.sh.event_request);
+   guest.event_read_busy = false;
+   mem.sh.event_request = mem.sh.event_reply = UINT64_MAX;
+   assert(!kbase_virtio_event_io(&guest,1,0,shadow,16,false));
+   assert(flushes == initial + 4 && mem.sh.event_request == 1);
+   cells[0] = 29;
+   assert(!kbase_virtio_event_io(&guest,1,0,shadow,16,false));
+   assert(flushes == initial + 5 && shadow[0] == 29 && shadow[1] == 9);
+   assert(mem.sh.event_request == 1 && mem.sh.event_reply == UINT64_MAX);
+   assert(!pthread_mutex_init(&host.worker_lock, NULL));
+   assert(!pthread_cond_init(&host.worker_cond, NULL));
+   host.worker_lock_init = true;
+   mem.sh.host_awake = 0;
+   vkbase_ctx_worker_wake(&host);
+   assert(host.worker_started);
+   while (__atomic_load_n(&mem.sh.event_reply, __ATOMIC_ACQUIRE) != 1)
+      sched_yield();
+   assert(mem.sh.event_valid && mem.sh.event_words[0] == 29 && mem.sh.event_words[1] == 9);
+   unsigned start = flushes;
+   for (unsigned i = 0; i < 1024; ++i) {
+      __atomic_store_n(&cells[0], i, __ATOMIC_RELEASE);
+      __atomic_store_n(&cells[1], ~((uint64_t)i), __ATOMIC_RELEASE);
+      if (!__atomic_load_n(&mem.sh.host_awake, __ATOMIC_ACQUIRE))
+         vkbase_ctx_worker_wake(&host);
+      assert(!kbase_virtio_event_io(&guest,1,0,shadow,16,false));
+      assert(shadow[0] == i && shadow[1] == ~((uint64_t)i));
+   }
+   printf("shared event reads %u/1024\n", 1024 - (flushes - start));
+   assert(flushes - start < 1024);
+   uint64_t bad = ((uint64_t)2000 << 32) | 8193;
+   __atomic_store_n(&mem.sh.event_request, bad, __ATOMIC_RELEASE);
+   vkbase_ctx_worker_wake(&host);
+   while (__atomic_load_n(&mem.sh.event_reply, __ATOMIC_ACQUIRE) != bad)
+      sched_yield();
+   assert(!mem.sh.event_valid);
+   vkbase_ctx_worker_stop(&host);
+   host.worker_lock_init = false;
+   pthread_cond_destroy(&host.worker_cond);
+   pthread_mutex_destroy(&host.worker_lock);
+   guest.caps &= ~VKBASE_CAP_EVENT_READ;
+
    static uint8_t upload[16007], gpu[16016];
    memset(upload,0x67,sizeof(upload));
    host.bos[2] = (struct vkbase_bo){.kind = VKBASE_BO_GPU_ONLY, .id = 2,

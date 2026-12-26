@@ -39,6 +39,8 @@ def main():
             extra = []
             if name == "bridge":
                 extra = ["-Wl,--wrap=ioctl", "-Wl,--wrap=open", host / "build/libvirtio_kbase.a"]
+            if name == "wait":
+                extra = ["-Wl,--wrap=ioctl"]
             libraries = libs[1:] if name == "wait" else libs
             run(*args, host / f"tests/test_guest_{name}.c", guest, "-o", binary,
                 *extra, *libraries, "-lpthread", "-ldrm", "-lm")
