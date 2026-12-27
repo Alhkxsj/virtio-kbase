@@ -80,6 +80,9 @@ vkbase_arena_init(struct vkbase_arena *arena, uint64_t size)
       close(fd);
       return err;
    }
+#ifdef MADV_HUGEPAGE
+   (void)madvise(ptr, size, MADV_HUGEPAGE);
+#endif
 
    struct vkbase_arena_node *pool =
       calloc(VKBASE_ARENA_NODE_POOL, sizeof(*pool));

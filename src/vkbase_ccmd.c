@@ -493,6 +493,17 @@ handle_bo_free(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr)
          bo->counts_vram = false;
       }
    } else if (bo->kind == VKBASE_BO_DMA_HEAP) {
+      /* Invalidate any borrowed dmabuf_res slot referencing this BO's gpu_va
+       * so a subsequent re-import cannot hand back a freed Mali GPU VA. */
+      for (uint32_t i = 0; i < VKBASE_MAX_DMABUF_RES; i++) {
+         if (ctx->dmabuf_res[i].in_use && ctx->dmabuf_res[i].borrowed &&
+             ctx->dmabuf_res[i].gpu_va == bo->gpu_va) {
+            ctx->dmabuf_res[i].in_use = false;
+            ctx->dmabuf_res[i].borrowed = false;
+            ctx->dmabuf_res[i].gpu_va = 0;
+            ctx->dmabuf_res[i].gpu_map = NULL;
+         }
+      }
       if (bo->cpu_map) {
          munmap(bo->cpu_map, bo->size);
       } else if (bo->gpu_va) {
@@ -1063,31 +1074,35 @@ vkbase_worker_main(void *opaque)
 
       uint64_t request = __atomic_load_n(&sh->event_request, __ATOMIC_ACQUIRE);
       bool read_pending = request != __atomic_load_n(&sh->event_reply, __ATOMIC_RELAXED);
-      if (ring_pending || gpu_busy || read_pending ||
-          __atomic_load_n(&ctx->worker_kicked, __ATOMIC_ACQUIRE)) {
-         __atomic_store_n(&ctx->worker_kicked, false, __ATOMIC_RELEASE);
-         pthread_mutex_lock(&ctx->lock);
-         if (!vkbase_ctx_stopped(ctx) && ctx->shmem_ptr) {
-            if (read_pending) {
-               read_event_locked(ctx, sh, request);
-               did_work = true;
-            }
-            if (ring_pending) {
-               int r = drain_fast_ring_locked(ctx, false);
-               if (r > 0)
+      bool need_work = ring_pending || read_pending ||
+                       __atomic_load_n(&ctx->worker_kicked, __ATOMIC_ACQUIRE);
+      if (need_work || gpu_busy) {
+         int locked = need_work ? (pthread_mutex_lock(&ctx->lock), 0)
+                                : pthread_mutex_trylock(&ctx->lock);
+         if (locked == 0) {
+            __atomic_store_n(&ctx->worker_kicked, false, __ATOMIC_RELEASE);
+            if (!vkbase_ctx_stopped(ctx) && ctx->shmem_ptr) {
+               if (read_pending) {
+                  read_event_locked(ctx, sh, request);
                   did_work = true;
+               }
+               if (ring_pending) {
+                  int r = drain_fast_ring_locked(ctx, false);
+                  if (r > 0)
+                     did_work = true;
+               }
+               gpu_busy = sync_shmem_queue_seqnos(ctx);
+               uint64_t req2 = __atomic_load_n(&sh->event_request, __ATOMIC_ACQUIRE);
+               if (req2 != __atomic_load_n(&sh->event_reply, __ATOMIC_RELAXED) &&
+                   !vkbase_ctx_stopped(ctx)) {
+                  read_event_locked(ctx, sh, req2);
+                  did_work = true;
+               }
+            } else {
+               gpu_busy = false;
             }
-            gpu_busy = sync_shmem_queue_seqnos(ctx);
-            uint64_t req2 = __atomic_load_n(&sh->event_request, __ATOMIC_ACQUIRE);
-            if (req2 != __atomic_load_n(&sh->event_reply, __ATOMIC_RELAXED) &&
-                !vkbase_ctx_stopped(ctx)) {
-               read_event_locked(ctx, sh, req2);
-               did_work = true;
-            }
-         } else {
-            gpu_busy = false;
+            pthread_mutex_unlock(&ctx->lock);
          }
-         pthread_mutex_unlock(&ctx->lock);
       }
 
       if (gpu_busy != counted_busy) {
@@ -1106,9 +1121,9 @@ vkbase_worker_main(void *opaque)
          last_active_ns = now;
          if (!busy_start_ns)
             busy_start_ns = now;
-         /* Never sleep with host_awake==1 on sub-2ms frames: keep <1us mirror
-          * & fast_ring pickup latency. For heavy >2ms frames, yield to timed
-          * condwait with host_awake==0 so any new submit wakes us instantly. */
+         /* Keep <1us mirror & fast_ring pickup latency on sub-2ms frames.
+          * For heavy >2ms frames, sleep in brief 50us timedwait slices while
+          * keeping host_awake==1 so Guest never panics into 300us VM-exits. */
          if (now - busy_start_ns < 2000000ull) {
 #if defined(__aarch64__)
             __asm__ volatile("yield" ::: "memory");
@@ -1117,8 +1132,6 @@ vkbase_worker_main(void *opaque)
 #endif
          } else {
             pthread_mutex_lock(&ctx->worker_lock);
-            __atomic_store_n(&sh->host_awake, 0u, __ATOMIC_RELEASE);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             bool recheck =
                __atomic_load_n(&sh->fast_head, __ATOMIC_ACQUIRE) !=
                __atomic_load_n(&sh->fast_tail, __ATOMIC_RELAXED) ||
@@ -1128,8 +1141,8 @@ vkbase_worker_main(void *opaque)
                 !__atomic_load_n(&ctx->worker_stop, __ATOMIC_ACQUIRE) &&
                 !vkbase_ctx_stopped(ctx)) {
                struct timespec ts;
-               clock_gettime(CLOCK_REALTIME, &ts);
-               ts.tv_nsec += 100000l; /* 100 us */
+               clock_gettime(CLOCK_MONOTONIC, &ts);
+               ts.tv_nsec += 50000l; /* 50 us */
                if (ts.tv_nsec >= 1000000000l) {
                   ts.tv_sec += 1;
                   ts.tv_nsec -= 1000000000l;
@@ -1137,7 +1150,6 @@ vkbase_worker_main(void *opaque)
                pthread_cond_timedwait(&ctx->worker_cond, &ctx->worker_lock, &ts);
             }
             __atomic_store_n(&ctx->worker_kicked, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&sh->host_awake, 1u, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&ctx->worker_lock);
          }
          continue;
@@ -1145,9 +1157,9 @@ vkbase_worker_main(void *opaque)
 
       busy_start_ns = 0;
       uint64_t idle_ns = now - last_active_ns;
-      if (idle_ns < 6000000ull) {
-         /* Stay hot with host_awake==1 for 6ms after last activity so back-to-
-          * back frames & Wayland buffer release waits never hit wake NOPs. */
+      if (idle_ns < 1500000ull) {
+         /* Stay hot with host_awake==1 for 1.5ms after last activity so
+          * back-to-back frames avoid wake NOPs without starving Guest vCPUs. */
 #if defined(__aarch64__)
          __asm__ volatile("yield" ::: "memory");
 #else
@@ -1435,7 +1447,10 @@ handle_res_get_gpu_va(struct vkbase_context *ctx,
    if (!rsp)
       return -EINVAL;
 
-   for (uint32_t i = 0; i < VKBASE_MAX_OBJECTS; i++) {
+   uint32_t limit = ctx->arena_res_high_water;
+   if (limit > VKBASE_MAX_OBJECTS)
+      limit = VKBASE_MAX_OBJECTS;
+   for (uint32_t i = 0; i < limit; i++) {
       if (ctx->arena_res[i].in_use && ctx->arena_res[i].res_id == req->res_id) {
          rsp->ret = 0;
          rsp->arena_offset = ctx->arena_res[i].arena_offset;
@@ -1477,8 +1492,16 @@ vkbase_ctx_get_sync_fence(struct vkbase_context *ctx, int *out_fence_fd)
       pthread_mutex_unlock(&ctx->lock);
       return -EIO;
    }
-   struct vkbase_queue *pending_q = NULL;
-   for (uint32_t i = 0; i < VKBASE_MAX_QUEUES; i++) {
+   struct vkbase_queue *first_q = NULL;
+   uint64_t vas[VKBASE_MAX_QUEUES];
+   uint64_t vals[VKBASE_MAX_QUEUES];
+   uint32_t nr_pending = 0;
+   uint64_t mask = ctx->active_queue_mask;
+   while (mask) {
+      uint32_t i = (uint32_t)__builtin_ctzll(mask);
+      mask &= mask - 1ull;
+      if (i >= VKBASE_MAX_QUEUES)
+         break;
       struct vkbase_queue *q = &ctx->queues[i];
       if (!q->in_use || !q->last_target_seqno || !q->seqno_map)
          continue;
@@ -1487,15 +1510,21 @@ vkbase_ctx_get_sync_fence(struct vkbase_context *ctx, int *out_fence_fd)
          pthread_mutex_unlock(&ctx->lock);
          return -EIO;
       }
-      if (cur < q->last_target_seqno)
-         pending_q = q;
+      if (cur < q->last_target_seqno) {
+         if (!first_q)
+            first_q = q;
+         vas[nr_pending] = q->seqno_va;
+         vals[nr_pending] = q->last_target_seqno - 1;
+         nr_pending++;
+      }
    }
    int ret = 0;
-   if (pending_q) {
-      ret = vkbase_mali_kcpu_signal_after_cqs(ctx, pending_q,
-                                              pending_q->seqno_va,
-                                              pending_q->last_target_seqno - 1,
+   if (nr_pending == 1) {
+      ret = vkbase_mali_kcpu_signal_after_cqs(ctx, first_q, vas[0], vals[0],
                                               out_fence_fd);
+   } else if (nr_pending > 1) {
+      ret = vkbase_mali_kcpu_signal_after_cqs_multi(ctx, first_q, vas, vals,
+                                                    nr_pending, out_fence_fd);
    }
    pthread_mutex_unlock(&ctx->lock);
    return ret;

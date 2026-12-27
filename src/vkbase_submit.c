@@ -243,6 +243,7 @@ publish(struct vkbase_context *ctx, struct ring_write *all,
    }
    if (vkbase_ctx_stopped(ctx))
       return -EIO;
+   bool all_coherent = true;
    for (uint32_t i = 0; i < count * packets; i++) {
       struct ring_write *w = &all[i];
       struct vkbase_queue *q = w->q;
@@ -253,6 +254,7 @@ publish(struct vkbase_context *ctx, struct ring_write *all,
       memcpy(ring + pos, w->data, w->size);
       memset(ring + pos + w->size, 0, w->padded - w->size);
       if (!q->ring_io_coherent) {
+         all_coherent = false;
          if ((w->wrap && vkbase_mali_mem_sync(ctx->mali_fd, q->ring_va,
               (uintptr_t)(ring + w->pos), w->wrap, BASE_SYNCSET_OP_MSYNC)) ||
              vkbase_mali_mem_sync(ctx->mali_fd, q->ring_va,
@@ -260,7 +262,15 @@ publish(struct vkbase_context *ctx, struct ring_write *all,
             return -EIO;
       }
    }
-   gpu_barrier();
+   if (all_coherent) {
+#if defined(__aarch64__)
+      __asm__ volatile("dmb ishst" ::: "memory");
+#else
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+   } else {
+      gpu_barrier();
+   }
    if (vkbase_ctx_stopped(ctx))
       return -EIO;
    for (uint32_t i = 0; i < count; i++) {

@@ -310,7 +310,13 @@ vkbase_ctx_create(struct vkbase_device *dev, uint32_t ctx_id, const char *name)
    snprintf(ctx->name, sizeof(ctx->name), "%s", name ? name : "vkbase");
    pthread_mutex_init(&ctx->lock, NULL);
    pthread_mutex_init(&ctx->worker_lock, NULL);
-   pthread_cond_init(&ctx->worker_cond, NULL);
+   {
+      pthread_condattr_t cattr;
+      pthread_condattr_init(&cattr);
+      pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+      pthread_cond_init(&ctx->worker_cond, &cattr);
+      pthread_condattr_destroy(&cattr);
+   }
    ctx->worker_lock_init = true;
 
    uint16_t maj = 0, min = 0;
