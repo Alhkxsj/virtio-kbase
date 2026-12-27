@@ -3,7 +3,8 @@ set -euo pipefail
 host=$(realpath "$(dirname "$0")/..")
 mesa=$(realpath "$host/../mesa-virtio")
 test "$mesa" != "$(realpath -m "$HOME/github/mesa")"
-test "$(git -C "$mesa" branch --show-current)" = gzvm-virtio
+branch="$(git -C "$mesa" branch --show-current)"
+test "$branch" = main || test "$branch" = gzvm-virtio
 cmp "$host/include/kbase_proto.h" "$mesa/src/panfrost/lib/kmod/virtio/kbase_proto.h"
 cd "$mesa"
 build=build-virtio
