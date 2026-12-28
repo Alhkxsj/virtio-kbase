@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -111,6 +112,8 @@ handle_get_props(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr)
       (const struct vkbase_ccmd_get_props_req *)hdr;
 
    size_t blob_sz = ctx->dev->gpuprops_size;
+   if (blob_sz > 65536u)
+      blob_sz = 65536u;
    if (req->max_blob_size < blob_sz)
       blob_sz = req->max_blob_size;
 
@@ -425,6 +428,13 @@ handle_bo_alias_create(struct vkbase_context *ctx,
    if (!rsp)
       return -EINVAL;
 
+   if (!req->stride_size || (req->stride_size & (VKBASE_PAGE_SIZE - 1)) ||
+       !req->count || req->count > 4u ||
+       req->stride_size > (1ull << 32) / req->count) {
+      rsp->ret = -EINVAL;
+      return 0;
+   }
+
    struct vkbase_bo *bo = alloc_bo_slot(ctx);
    if (!bo) {
       rsp->ret = -ENOSPC;
@@ -445,7 +455,7 @@ handle_bo_alias_create(struct vkbase_context *ctx,
    }
 
    bo->kind = VKBASE_BO_ALIAS;
-   bo->size = req->stride_size * req->count;
+   bo->size = req->stride_size * (uint64_t)req->count;
    bo->gpu_va = alias_va;
    bo->cpu_map = alias_map;
    bo->backing_gpu_va = backing_va;
@@ -545,7 +555,18 @@ handle_bo_sync(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr)
       rsp->ret = -EINVAL;
       return 0;
    }
+   if (req->op != VKBASE_SYNC_TO_DEVICE && req->op != VKBASE_SYNC_FROM_DEVICE) {
+      rsp->ret = -EINVAL;
+      return 0;
+   }
 
+   /* Hardware safety rule (MT6991 r49p1): NEVER invoke KBASE_IOCTL_MEM_SYNC on
+    * a USER_BUFFER Arena region. On coherent ACE-Lite hardware CPU/GPU caches
+    * are hardware-snooped; otherwise use ARM64 userspace dc cvac/civac. */
+   if (ctx->arena_io_coherent) {
+      rsp->ret = 0;
+      return 0;
+   }
    uint8_t op = (req->op == VKBASE_SYNC_FROM_DEVICE) ? BASE_SYNCSET_OP_CSYNC
                                                      : BASE_SYNCSET_OP_MSYNC;
    uint64_t user_addr =
@@ -824,6 +845,9 @@ handle_csf_submit(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr,
    const struct vkbase_ccmd_csf_submit_req *req =
       (const struct vkbase_ccmd_csf_submit_req *)hdr;
 
+   if (!req->nr_entries || req->nr_entries > VKBASE_MAX_QUEUES)
+      return -EINVAL;
+
    size_t entries_bytes =
       (size_t)req->nr_entries * sizeof(struct vkbase_csf_submit_entry);
    if (hdr->len < sizeof(*req) + entries_bytes)
@@ -858,8 +882,12 @@ handle_csf_submit(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr,
    }
    if (!ret && fenced) {
       struct vkbase_queue *q = find_queue(ctx, entries[0].queue_id);
-      ret = vkbase_mali_kcpu_signal_after_cqs(ctx, q, q->seqno_va,
-                                             entries[0].target_seqno - 1, out_fence_fd);
+      if (!q || entries[0].target_seqno == 0)
+         ret = -EINVAL;
+      else
+         ret = vkbase_mali_kcpu_signal_after_cqs(ctx, q, q->seqno_va,
+                                                 entries[0].target_seqno - 1,
+                                                 out_fence_fd);
    }
 
    if (ret < 0) {
@@ -957,7 +985,7 @@ drain_fast_ring_locked(struct vkbase_context *ctx, bool wait_on_full)
       }
       /* Snapshot only contiguous published bytes, including the headers.
        * Validation and publication must use this same private copy. */
-      _Alignas(8) uint8_t local_rec[4096];
+      _Alignas(8) uint8_t local_rec[VKBASE_FAST_RING_SIZE];
       uint32_t bytes = VKBASE_FAST_RING_SIZE - pos;
       if (bytes > avail)
          bytes = avail;
@@ -1057,7 +1085,26 @@ vkbase_worker_main(void *opaque)
    if (!sh)
       return NULL;
 
+   (void)prctl(PR_SET_NAME, "vkbase-worker", 0, 0, 0);
    (void)prctl(PR_SET_TIMERSLACK, 1ul, 0, 0, 0);
+   /* Best-effort latency boost so CFS does not preempt sub-us ring pickup. */
+   (void)setpriority(PRIO_PROCESS, 0, -4);
+
+   uint64_t busy_spin_ns = 2000000ull;
+   uint64_t idle_spin_ns = 1500000ull;
+   const char *env_busy = getenv("VKBASE_WORKER_BUSY_SPIN_US");
+   if (env_busy && *env_busy) {
+      unsigned long v = strtoul(env_busy, NULL, 0);
+      if (v <= 8000ul)
+         busy_spin_ns = (uint64_t)v * 1000ull;
+   }
+   const char *env_idle = getenv("VKBASE_WORKER_SPIN_US");
+   if (env_idle && *env_idle) {
+      unsigned long v = strtoul(env_idle, NULL, 0);
+      if (v <= 8000ul)
+         idle_spin_ns = (uint64_t)v * 1000ull;
+   }
+
    __atomic_store_n(&sh->host_awake, 1u, __ATOMIC_RELEASE);
    uint64_t last_active_ns = monotonic_ns();
    uint64_t busy_start_ns = 0;
@@ -1107,6 +1154,8 @@ vkbase_worker_main(void *opaque)
 
       if (gpu_busy != counted_busy) {
          vkbase_dvfs_transition(ctx->dev, gpu_busy);
+         if (gpu_busy)
+            vkbase_dvfs_wake_burst(ctx->dev);
          counted_busy = gpu_busy;
       }
 
@@ -1124,7 +1173,7 @@ vkbase_worker_main(void *opaque)
          /* Keep <1us mirror & fast_ring pickup latency on sub-2ms frames.
           * For heavy >2ms frames, sleep in brief 50us timedwait slices while
           * keeping host_awake==1 so Guest never panics into 300us VM-exits. */
-         if (now - busy_start_ns < 2000000ull) {
+         if (now - busy_start_ns < busy_spin_ns) {
 #if defined(__aarch64__)
             __asm__ volatile("yield" ::: "memory");
 #else
@@ -1157,7 +1206,7 @@ vkbase_worker_main(void *opaque)
 
       busy_start_ns = 0;
       uint64_t idle_ns = now - last_active_ns;
-      if (idle_ns < 1500000ull) {
+      if (idle_ns < idle_spin_ns) {
          /* Stay hot with host_awake==1 for 1.5ms after last activity so
           * back-to-back frames avoid wake NOPs without starving Guest vCPUs. */
 #if defined(__aarch64__)
@@ -1252,7 +1301,7 @@ handle_queue_wait(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr,
     */
    if (req->flags & VKBASE_QUEUE_WAIT_FLAG_ASYNC_FENCE) {
       if (!q || !out_fence_fd || *out_fence_fd >= 0 ||
-          req->target_seqno > q->last_target_seqno)
+          req->target_seqno == 0 || req->target_seqno > q->last_target_seqno)
          return -EINVAL;
       uint64_t cur = read_queue_seqno(ctx, q);
       if (vkbase_ctx_stopped(ctx))
@@ -1394,6 +1443,12 @@ handle_scanout_bind(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr)
       rsp->ret = -ENOENT;
       return 0;
    }
+   if (!req->res_id || !req->width || !req->height || !req->stride ||
+       req->stride > UINT64_MAX / req->height ||
+       (req->modifier == 0 && (uint64_t)req->stride * req->height > bo->size)) {
+      rsp->ret = -EINVAL;
+      return 0;
+   }
 
    struct vkbase_scanout_entry *entry = NULL;
    for (uint32_t i = 0; i < VKBASE_MAX_SCANOUTS; i++) {
@@ -1419,6 +1474,7 @@ handle_scanout_bind(struct vkbase_context *ctx, const struct vdrm_ccmd_req *hdr)
    entry->info.fourcc = req->fourcc;
    entry->info.modifier = req->modifier;
 
+   vkbase_dvfs_notify_present(ctx->dev);
    rsp->ret = 0;
    return 0;
 }

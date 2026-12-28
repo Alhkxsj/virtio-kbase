@@ -71,7 +71,11 @@ if not meson.is_cross_build()
   test_import = executable('test_dmabuf_import', 'tests/test_dmabuf_import.c',
     include_directories : inc, dependencies : [virtio_kbase_dep],
     link_args : ['-Wl,--wrap=ioctl'])
+  test_fuzz = executable('test_ccmd_fuzz', 'tests/test_ccmd_fuzz.c',
+    include_directories : inc, dependencies : [virtio_kbase_dep],
+    link_args : ['-Wl,--wrap=ioctl'])
   test('dmabuf_import', test_import, suite : 'offline', timeout : 10)
+  test('ccmd_fuzz', test_fuzz, suite : 'offline', timeout : 10)
   test('submit', test_submit, suite : 'offline', timeout : 10)
   test('csf_events', test_events, suite : 'offline', timeout : 10)
 endif

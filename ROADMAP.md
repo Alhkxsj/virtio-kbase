@@ -103,6 +103,9 @@
   - `VKBASE_CAP_FAST_RING` 8 KiB SPSC 无锁快速提交环 + 按需 0% CPU 休眠 Host worker 实时镜像 `queue_seqno`；`vkbase_submit.c` 合并就绪同形包共用单次硬件 doorbell（Mali-G925 实测 16 批 -16.7%、64 批 -22.1%）
   - Guest `kbase_virtio_csf_submit` 改为零 `malloc` 零中间拷贝分散-聚集（CPU 提交耗时 -9.5%～-36.8%）；修复过期 `latest_flush` 导致的计算旧值问题（48/48 全过）、QEMU DMA-BUF/软件帧缓冲切换 `SIGSEGV`（`vkbase_set_dmabuf_scanout`）、以及 500 µs 短等待提前超时（`ppoll` 统一截止时间，40/40 通过）
   - Host `panvk-kbase-powerd` DVFS 客户端接入真实队列重叠忙碌时间估算；新增跨端模拟回归套件 `scripts/test-guest-kmod.py`、`test_guest_bridge.c`、`test_guest_wait.c`；完整实测数据归档至 [docs/codex-2026-12-26/RESULTS.md](docs/codex-2026-12-26/RESULTS.md)
-- [ ] **长尾等待根治（P1-LONGTAIL-WAIT）**：1200×2600 绘制 GPU 时间戳 P95 仅 119 µs，但提交至完成 P95 达 962.5 µs（37/48 慢帧卡在主机提交后至 GPU 首时间戳区间），待排查 Mali 调度/唤醒与 vCPU 抖动
+- [x] **Host/Guest 稳定性加固 + 长尾等待与 DVFS 突发唤醒 + 宿主机 Mesa 性能优化合入（2026-12-28，离线编译/单测通过，待镜像实测）**：
+  - `virtio-kbase`：`vkbase_ccmd.c` 补齐 `handle_bo_sync` 禁 `USER_BUFFER` `MEM_SYNC`、alias 溢出、`csf_submit`/`queue_wait`/`scanout_bind` 边界、`fast_ring` 8 KiB 缓冲；`vkbase_worker_main` 增加 `setpriority(-4)` 与 `idle->busy` `vkbase_dvfs_wake_burst()`、`frame_us_ema`/`presents` 上报；新增 `tests/test_ccmd_fuzz.c` 离线回归（5/5 全过）
+  - `mesa-virtio`：合入宿主机 Mesa clean-room 优化（KRAID CR-01 统计/哈希、CR-02 比较/clamp 融合与邻近标量常量复用、CR-03 分级消息延迟调度、CR-08 有上限延迟 BO 释放、CR-09 completion 池复用、CR-10 `PANVK_KBASE_TRIM_TLS`/`BO_PAD_PAGES`/`GPU_UNCACHED_SYSTEM`）与 `VKBASE_GUEST_SPIN_US` 调优
+- [ ] **长尾等待实机复测（P1-LONGTAIL-WAIT）**：待镜像实测对比优化前后 1200×2600 P95 提交至完成延迟
 - [ ] **独立辅助内核模块 `kmod/kbase_vbridge.ko`**（`ioeventfd/irqfd` 低延迟 CSF 踢队列与 fence 唤醒）
 - [ ] **Zink / Wayland / 多进程重度游戏压测与调优**

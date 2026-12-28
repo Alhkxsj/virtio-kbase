@@ -145,6 +145,76 @@ vkbase_dvfs_transition(struct vkbase_device *dev, bool busy)
    pthread_mutex_unlock(&dev->usage_lock);
 }
 
+static void
+dvfs_send_sample_locked(struct vkbase_device *dev, uint64_t now)
+{
+   if (dev->dvfs_sock < 0)
+      dvfs_connect(dev, now);
+   __atomic_store_n(&dev->dvfs_last_send_ns, now, __ATOMIC_RELAXED);
+   if (dev->dvfs_sock < 0)
+      return;
+
+   pthread_mutex_lock(&dev->usage_lock);
+   uint64_t sample_ns = dvfs_monotonic_ns();
+   uint64_t busy_ns = vkbase_usage_busy_ns(&dev->usage, sample_ns);
+   uint64_t wall_ns = dev->usage.start_ns ? sample_ns - dev->usage.start_ns : 0;
+   pthread_mutex_unlock(&dev->usage_lock);
+
+   uint64_t last_sub = __atomic_load_n(&dev->dvfs_last_submit_ns, __ATOMIC_RELAXED);
+   uint64_t idle_us = (last_sub && sample_ns > last_sub)
+                         ? (sample_ns - last_sub) / 1000ull
+                         : 0;
+   struct vkbase_power_sample s = {
+      .magic = VKBASE_POWERD_MAGIC,
+      .version = VKBASE_POWERD_VERSION,
+      .size = sizeof(s),
+      .pid = (uint32_t)getpid(),
+      .profile = 0u, /* PANVK_POWER_PROFILE_AUTO */
+      .flags = 1u,   /* PANVK_POWER_FLAG_DDR */
+      .submits = __atomic_load_n(&dev->dvfs_submits, __ATOMIC_RELAXED),
+      .presents = __atomic_load_n(&dev->dvfs_presents, __ATOMIC_RELAXED),
+      .frame_us_ema = __atomic_load_n(&dev->dvfs_frame_us_ema, __ATOMIC_RELAXED),
+      .idle_us = idle_us,
+      .gpu_busy_us = busy_ns / 1000ull,
+      .gpu_wall_us = wall_ns / 1000ull,
+   };
+   ssize_t rc = send(dev->dvfs_sock, &s, sizeof(s), MSG_NOSIGNAL | MSG_DONTWAIT);
+   if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+      close(dev->dvfs_sock);
+      dev->dvfs_sock = -1;
+      dev->dvfs_retry_ns = 0;
+   }
+}
+
+void
+vkbase_dvfs_notify_present(struct vkbase_device *dev)
+{
+   if (!dev)
+      return;
+   __atomic_fetch_add(&dev->dvfs_presents, 1, __ATOMIC_RELAXED);
+}
+
+void
+vkbase_dvfs_wake_burst(struct vkbase_device *dev)
+{
+   if (!dev)
+      return;
+   uint64_t last = __atomic_load_n(&dev->dvfs_last_send_ns, __ATOMIC_RELAXED);
+   uint64_t now = dvfs_monotonic_ns();
+   /* On idle -> busy transition after >= 12 ms quiet period, notify powerd
+    * immediately instead of waiting for the 24 ms throttle window so Mali
+    * exits low-clock sleep promptly on interactive frame bursts. */
+   if (last && now > last && now - last < 12000000ull)
+      return;
+   if (pthread_mutex_trylock(&dev->dvfs_lock) != 0)
+      return;
+   now = dvfs_monotonic_ns();
+   last = __atomic_load_n(&dev->dvfs_last_send_ns, __ATOMIC_RELAXED);
+   if (!last || now - last >= 12000000ull)
+      dvfs_send_sample_locked(dev, now);
+   pthread_mutex_unlock(&dev->dvfs_lock);
+}
+
 void
 vkbase_dvfs_notify_submit(struct vkbase_device *dev, unsigned count)
 {
@@ -152,9 +222,20 @@ vkbase_dvfs_notify_submit(struct vkbase_device *dev, unsigned count)
       return;
    __atomic_fetch_add(&dev->dvfs_submits, count, __ATOMIC_RELAXED);
 
+   uint64_t now = dvfs_monotonic_ns();
+   uint64_t prev_sub = __atomic_exchange_n(&dev->dvfs_last_submit_ns, now,
+                                           __ATOMIC_RELAXED);
+   if (prev_sub && now > prev_sub) {
+      uint64_t dt_us = (now - prev_sub) / 1000ull;
+      if (dt_us > 0 && dt_us <= 200000ull) {
+         uint64_t ema = __atomic_load_n(&dev->dvfs_frame_us_ema, __ATOMIC_RELAXED);
+         uint64_t next_ema = ema ? ((ema * 7ull + dt_us) / 8ull) : dt_us;
+         __atomic_store_n(&dev->dvfs_frame_us_ema, next_ema, __ATOMIC_RELAXED);
+      }
+   }
+
    /* Fast lock-free throttle: only touch socket every ~24 ms */
    uint64_t last = __atomic_load_n(&dev->dvfs_last_send_ns, __ATOMIC_RELAXED);
-   uint64_t now = dvfs_monotonic_ns();
    if (now <= last || now - last < 24000000ull)
       return;
 
@@ -162,40 +243,8 @@ vkbase_dvfs_notify_submit(struct vkbase_device *dev, unsigned count)
       return;
    now = dvfs_monotonic_ns();
    last = __atomic_load_n(&dev->dvfs_last_send_ns, __ATOMIC_RELAXED);
-   if (now - last < 24000000ull) {
-      pthread_mutex_unlock(&dev->dvfs_lock);
-      return;
-   }
-   if (dev->dvfs_sock < 0)
-      dvfs_connect(dev, now);
-   __atomic_store_n(&dev->dvfs_last_send_ns, now, __ATOMIC_RELAXED);
-   if (dev->dvfs_sock >= 0) {
-      pthread_mutex_lock(&dev->usage_lock);
-      uint64_t sample_ns = dvfs_monotonic_ns();
-      uint64_t busy_ns = vkbase_usage_busy_ns(&dev->usage, sample_ns);
-      uint64_t wall_ns = dev->usage.start_ns ? sample_ns - dev->usage.start_ns : 0;
-      pthread_mutex_unlock(&dev->usage_lock);
-      struct vkbase_power_sample s = {
-         .magic = VKBASE_POWERD_MAGIC,
-         .version = VKBASE_POWERD_VERSION,
-         .size = sizeof(s),
-         .pid = (uint32_t)getpid(),
-         .profile = 0u, /* PANVK_POWER_PROFILE_AUTO */
-         .flags = 1u,   /* PANVK_POWER_FLAG_DDR */
-         .submits = __atomic_load_n(&dev->dvfs_submits, __ATOMIC_RELAXED),
-         .presents = 0,
-         .frame_us_ema = 0,
-         .idle_us = 0,
-         .gpu_busy_us = busy_ns / 1000ull,
-         .gpu_wall_us = wall_ns / 1000ull,
-      };
-      ssize_t rc = send(dev->dvfs_sock, &s, sizeof(s), MSG_NOSIGNAL | MSG_DONTWAIT);
-      if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-         close(dev->dvfs_sock);
-         dev->dvfs_sock = -1;
-         dev->dvfs_retry_ns = 0;
-      }
-   }
+   if (now - last >= 24000000ull)
+      dvfs_send_sample_locked(dev, now);
    pthread_mutex_unlock(&dev->dvfs_lock);
 }
 

@@ -119,6 +119,9 @@ struct vkbase_device {
    pthread_mutex_t dvfs_lock;
    int dvfs_sock;
    uint64_t dvfs_submits;         /* atomic cumulative submits */
+   uint64_t dvfs_presents;        /* atomic cumulative scanout presents */
+   uint64_t dvfs_last_submit_ns;  /* atomic monotonic timestamp of last submit */
+   uint64_t dvfs_frame_us_ema;    /* atomic smoothed inter-submit/frame interval */
    uint64_t dvfs_last_send_ns;
    uint64_t dvfs_retry_ns;
    uint64_t dvfs_next_launch_ns;
@@ -324,6 +327,8 @@ void vkbase_events_stop(struct vkbase_context *ctx);
 void vkbase_ctx_worker_wake(struct vkbase_context *ctx);
 void vkbase_ctx_worker_stop(struct vkbase_context *ctx);
 void vkbase_dvfs_notify_submit(struct vkbase_device *dev, unsigned count);
+void vkbase_dvfs_notify_present(struct vkbase_device *dev);
+void vkbase_dvfs_wake_burst(struct vkbase_device *dev);
 void vkbase_dvfs_transition(struct vkbase_device *dev, bool busy);
 void vkbase_dvfs_close(struct vkbase_device *dev);
 void vkbase_device_fail(struct vkbase_device *dev, const char *reason);
