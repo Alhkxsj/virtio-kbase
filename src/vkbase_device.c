@@ -39,6 +39,96 @@ struct vkbase_power_sample {
    uint64_t gpu_wall_us;
 };
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <limits.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+static void *
+dvfs_start_daemon(void *unused)
+{
+   Dl_info info;
+   char path[PATH_MAX];
+   struct stat st;
+   const char *name;
+   (void)unused;
+   if (!dladdr((void *)dvfs_start_daemon, &info) || !info.dli_fname ||
+       strncmp(info.dli_fname, "/data/app/", 10) ||
+       !(name = strrchr(info.dli_fname, '/')) || strcmp(name, "/libqemu-gzvm.so"))
+      return NULL;
+
+   int len = snprintf(path, sizeof(path), "%.*s/libalspower.so",
+                      (int)(name - info.dli_fname), info.dli_fname);
+   if (len < 0 || (size_t)len >= sizeof(path) || lstat(path, &st) ||
+       !S_ISREG(st.st_mode) || (st.st_uid != 0 && st.st_uid != 1000) ||
+       (st.st_mode & 0022))
+      return NULL;
+
+   char *args[] = {path, NULL};
+   char *env[] = {"PATH=/system/bin", NULL};
+   pid_t pid;
+   int err = posix_spawn(&pid, path, NULL, NULL, args, env);
+   if (err) {
+      vkbase_log("vkbase: powerd spawn failed: %s", strerror(err));
+      return NULL;
+   }
+   int status;
+   while (waitpid(pid, &status, 0) < 0) {
+      if (errno != EINTR)
+         return NULL;
+   }
+   vkbase_log("vkbase: powerd launcher status=%d", status);
+   return NULL;
+}
+#endif
+
+static void
+dvfs_connect(struct vkbase_device *dev, uint64_t now)
+{
+   if (now < dev->dvfs_retry_ns)
+      return;
+   dev->dvfs_retry_ns = now + 5000000000ull;
+   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+      return;
+   struct sockaddr_un addr = { .sun_family = AF_UNIX };
+   size_t len = sizeof(VKBASE_POWERD_SOCKET) - 1;
+   memcpy(addr.sun_path + 1, VKBASE_POWERD_SOCKET, len);
+   socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + len;
+   if (connect(fd, (struct sockaddr *)&addr, alen) == 0) {
+      struct ucred cred;
+      socklen_t size = sizeof(cred);
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) == 0 &&
+          (cred.uid == geteuid() || cred.uid == 0 || cred.uid == 1000)) {
+         dev->dvfs_sock = fd;
+         vkbase_log("vkbase: connected to @%s DVFS daemon uid=%u pid=%d",
+                    VKBASE_POWERD_SOCKET, cred.uid, cred.pid);
+         return;
+      }
+      errno = EACCES;
+   }
+   int err = errno;
+   close(fd);
+   if (now < dev->dvfs_next_launch_ns)
+      return;
+   dev->dvfs_next_launch_ns = now + 30000000000ull;
+   dev->dvfs_retry_ns = now + 200000000ull;
+#ifdef __ANDROID__
+   if (err == ECONNREFUSED && geteuid() == 0) {
+      pthread_t thread;
+      if (pthread_create(&thread, NULL, dvfs_start_daemon, NULL) == 0) {
+         pthread_detach(thread);
+         vkbase_log("vkbase: @%s unavailable, requesting startup", VKBASE_POWERD_SOCKET);
+         return;
+      }
+   }
+#endif
+   vkbase_log("vkbase: @%s connect failed: errno=%d (%s)",
+              VKBASE_POWERD_SOCKET, err, strerror(err));
+}
+
 static uint64_t
 dvfs_monotonic_ns(void)
 {
@@ -76,33 +166,8 @@ vkbase_dvfs_notify_submit(struct vkbase_device *dev, unsigned count)
       pthread_mutex_unlock(&dev->dvfs_lock);
       return;
    }
-   if (dev->dvfs_sock < 0) {
-      if (dev->dvfs_last_retry_ns && now - dev->dvfs_last_retry_ns < 5000000000ull) {
-         __atomic_store_n(&dev->dvfs_last_send_ns, now, __ATOMIC_RELAXED);
-         pthread_mutex_unlock(&dev->dvfs_lock);
-         return;
-      }
-      dev->dvfs_last_retry_ns = now;
-      int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-      if (fd >= 0) {
-         struct sockaddr_un addr = { .sun_family = AF_UNIX };
-         size_t nlen = sizeof(VKBASE_POWERD_SOCKET) - 1;
-         memcpy(addr.sun_path + 1, VKBASE_POWERD_SOCKET, nlen);
-         socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
-         if (connect(fd, (struct sockaddr *)&addr, alen) == 0) {
-            dev->dvfs_sock = fd;
-            vkbase_log("vkbase: connected to @%s DVFS daemon", VKBASE_POWERD_SOCKET);
-         } else {
-            static bool logged_dvfs_err;
-            if (!logged_dvfs_err) {
-               logged_dvfs_err = true;
-               vkbase_log("vkbase: @%s connect failed: errno=%d (%s)",
-                          VKBASE_POWERD_SOCKET, errno, strerror(errno));
-            }
-            close(fd);
-         }
-      }
-   }
+   if (dev->dvfs_sock < 0)
+      dvfs_connect(dev, now);
    __atomic_store_n(&dev->dvfs_last_send_ns, now, __ATOMIC_RELAXED);
    if (dev->dvfs_sock >= 0) {
       pthread_mutex_lock(&dev->usage_lock);
@@ -128,6 +193,7 @@ vkbase_dvfs_notify_submit(struct vkbase_device *dev, unsigned count)
       if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
          close(dev->dvfs_sock);
          dev->dvfs_sock = -1;
+         dev->dvfs_retry_ns = 0;
       }
    }
    pthread_mutex_unlock(&dev->dvfs_lock);

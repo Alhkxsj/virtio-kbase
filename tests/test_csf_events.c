@@ -31,7 +31,7 @@ int __wrap_ioctl(int fd, unsigned long cmd, ...)
    return 0;
 }
 
-enum scenario { NORMAL, FAULT, TILER_OOM, QUEUE_FAULT, SHORT_READ, DISCONNECT, ACK_ERROR };
+enum scenario { NORMAL, FAULT, TILER_OOM, QUEUE_FAULT, GROUP_A, GROUP_B, SHORT_READ, DISCONNECT, ACK_ERROR };
 static void exercise(enum scenario which)
 {
    struct vkbase_device dev = {0};
@@ -58,6 +58,13 @@ static void exercise(enum scenario which)
          (which == TILER_OOM)   ? BASE_GPU_QUEUE_GROUP_ERROR_TILER_HEAP_OOM :
          (which == QUEUE_FAULT) ? BASE_GPU_QUEUE_GROUP_QUEUE_ERROR_FAULT :
                                   BASE_GPU_QUEUE_GROUP_ERROR_TIMEOUT;
+      assert(write(s[1], &n, sizeof(n)) == sizeof(n));
+   }
+   if (which == GROUP_A || which == GROUP_B) {
+      n.type = BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR;
+      struct base_gpu_queue_group_error *e = &n.payload.csg_error.error;
+      e->error_type = BASE_GPU_QUEUE_GROUP_ERROR_FATAL;
+      e->payload.fatal_group.status = which == GROUP_A ? 0x22c00488 : 0x2ac00488;
       assert(write(s[1], &n, sizeof(n)) == sizeof(n));
    }
    n.type = BASE_CSF_NOTIFICATION_CPU_QUEUE_DUMP;

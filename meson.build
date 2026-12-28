@@ -58,12 +58,20 @@ if get_option('hardware_tests')
 endif
 
 if not meson.is_cross_build()
+  test_dvfs = executable('test_dvfs', 'tests/test_dvfs.c',
+    include_directories : inc, dependencies : [virtio_kbase_dep],
+    link_args : ['-Wl,--wrap=connect', '-Wl,--wrap=clock_gettime'])
+  test('dvfs', test_dvfs, suite : 'offline', timeout : 10)
   test_events = executable('test_csf_events', 'tests/test_csf_events.c',
     include_directories : inc, dependencies : [virtio_kbase_dep],
     link_args : ['-Wl,--wrap=ioctl'])
   test_submit = executable('test_submit', 'tests/test_submit.c',
     include_directories : inc, dependencies : [virtio_kbase_dep],
     link_args : ['-Wl,--wrap=ioctl', '-Wl,--wrap=open'])
+  test_import = executable('test_dmabuf_import', 'tests/test_dmabuf_import.c',
+    include_directories : inc, dependencies : [virtio_kbase_dep],
+    link_args : ['-Wl,--wrap=ioctl'])
+  test('dmabuf_import', test_import, suite : 'offline', timeout : 10)
   test('submit', test_submit, suite : 'offline', timeout : 10)
   test('csf_events', test_events, suite : 'offline', timeout : 10)
 endif

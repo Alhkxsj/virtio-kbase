@@ -422,8 +422,11 @@ vkbase_mali_import_dmabuf(int mali_fd, int dmabuf_fd, uint64_t size,
       return -EINVAL;
    uint64_t aligned = (size + VKBASE_PAGE_SIZE - 1) & ~(VKBASE_PAGE_SIZE - 1);
    int phandle_fd = dmabuf_fd;
+   /* Android Mali EGL imports these same dma-bufs as inner-shareable.
+    * IMPORT_SHARED selects the VA zone only. Mixing cache shareability
+    * across GPU mappings can trigger GPU_SHAREABILITY_FAULT (0x88). */
    uint64_t flags = BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-                    BASE_MEM_IMPORT_SHARED;
+                    BASE_MEM_IMPORT_SHARED | BASE_MEM_COHERENT_LOCAL;
 
    union kbase_ioctl_mem_import imp = {0};
    imp.in.flags = flags;
@@ -431,6 +434,12 @@ vkbase_mali_import_dmabuf(int mali_fd, int dmabuf_fd, uint64_t size,
    imp.in.type = BASE_MEM_IMPORT_TYPE_UMM;
    if (xioctl(mali_fd, KBASE_IOCTL_MEM_IMPORT, &imp) < 0)
       return -errno;
+
+   if (!(imp.out.flags & BASE_MEM_COHERENT_LOCAL)) {
+      struct kbase_ioctl_mem_free mf = { .gpu_addr = imp.out.gpu_va };
+      (void)xioctl(mali_fd, KBASE_IOCTL_MEM_FREE, &mf);
+      return -EOPNOTSUPP;
+   }
 
    return finalize_import_mapping(mali_fd, imp.out.gpu_va, imp.out.flags,
                                   aligned, out_gpu_va, out_gpu_map);

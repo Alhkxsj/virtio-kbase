@@ -120,7 +120,8 @@ struct vkbase_device {
    int dvfs_sock;
    uint64_t dvfs_submits;         /* atomic cumulative submits */
    uint64_t dvfs_last_send_ns;
-   uint64_t dvfs_last_retry_ns;
+   uint64_t dvfs_retry_ns;
+   uint64_t dvfs_next_launch_ns;
    pthread_mutex_t usage_lock;
    struct vkbase_gpu_usage usage;
 };
